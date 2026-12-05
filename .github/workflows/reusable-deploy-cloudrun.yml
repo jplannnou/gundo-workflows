@@ -116,6 +116,15 @@ on:
         description: 'Enable session affinity (sticky sessions)'
         type: boolean
         default: false
+      no-session-affinity:
+        description: |
+          Explicitly DISABLE session affinity (`--no-session-affinity`).
+          `session-affinity: false` only omits the flag, and `gcloud run deploy`
+          then keeps whatever the service already had, so affinity enabled once
+          survives every later deploy. Set this to turn it off for good.
+          Cannot be combined with `session-affinity: true`.
+        type: boolean
+        default: false
       allow-unauthenticated:
         description: |
           If true, passes `--allow-unauthenticated` to `gcloud run deploy` AND
@@ -216,6 +225,12 @@ jobs:
         if: inputs.stage-only == true && inputs.skip-canary == true
         run: |
           echo '::error::stage-only and skip-canary cannot both be true'
+          exit 1
+
+      - name: Validate session affinity
+        if: inputs.session-affinity == true && inputs.no-session-affinity == true
+        run: |
+          echo '::error::session-affinity and no-session-affinity cannot both be true'
           exit 1
 
       - name: Checkout gundo-workflows scripts
@@ -377,6 +392,8 @@ jobs:
             fi
             if [ "${{ inputs.session-affinity }}" = "true" ]; then
               echo "--session-affinity"
+            elif [ "${{ inputs.no-session-affinity }}" = "true" ]; then
+              echo "--no-session-affinity"
             fi
 
             # Optional networking
