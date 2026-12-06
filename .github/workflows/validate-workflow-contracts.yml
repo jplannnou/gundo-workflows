@@ -20,6 +20,8 @@ jobs:
         run: node --test scripts/test-cosign-security-floor.mjs scripts/test-cosign-version-selector.mjs
       - name: Stage-only deployment contract
         run: node --test scripts/test-stage-only-deploy-contract.mjs
+      - name: Session affinity contract
+        run: node --test scripts/test-session-affinity-contract.mjs
       - name: Canary failure reporter contract
         run: node --test scripts/test-report-canary-failure.mjs
       - name: Trivy installer offline regression and mutation tests
