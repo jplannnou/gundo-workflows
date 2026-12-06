@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { evaluateTrivyReport } from "./gate-trivy-report.mjs";
+import { autofixEntries, escapeWorkflowData, evaluateTrivyReport, formatAnnotations } from "./gate-trivy-report.mjs";
 
 const activeNodeForge = {
   ghsa_id: "GHSA-86w9-cpqp-85rv", cve_id: "CVE-2026-85393", withdrawn_at: null,
@@ -172,4 +174,231 @@ test("the CLI accepts an actual empty Trivy JSON report without a network reques
   const run = spawnSync(process.execPath, ["scripts/gate-trivy-report.mjs", "--report", fileURLToPath(reportPath), "--severity", "HIGH,CRITICAL"], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /0 blocking/);
+});
+
+// --- Annotations and --json-out -------------------------------------------
+// The fixtures use a non-npm lockfile type (pnpm), so no advisory lookup runs
+// and the CLI tests below never touch the network.
+const GATE = fileURLToPath(new URL("./gate-trivy-report.mjs", import.meta.url));
+const fixturePath = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+const FLOOR = { severity: "HIGH,CRITICAL" };
+const CVE_TITLE = "::error title=CVE bloqueante::";
+function runGate(args, options = {}) {
+  return spawnSync(process.execPath, [GATE, ...args], { encoding: "utf8", ...options });
+}
+function pnpmFindings(count, offset = 0) {
+  return report([{
+    Target: "pnpm-lock.yaml", Class: "lang-pkgs", Type: "pnpm",
+    Vulnerabilities: Array.from({ length: count }, (_, index) => ({
+      VulnerabilityID: `CVE-2026-${100000 + offset + index}`, PkgName: `pkg-${offset + index}`,
+      InstalledVersion: "1.0.0", FixedVersion: "1.0.1", Severity: "HIGH",
+    })),
+  }]);
+}
+async function withTempDir(body) {
+  const dir = await mkdtemp(join(tmpdir(), "gate-trivy-"));
+  try { return await body(dir); } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+test("annotation names the CVE, package, installed version, fix and lockfile", async () => {
+  const result = await evaluateTrivyReport(await readFixture("trivy-cross-spawn-blocking.json"), FLOOR);
+  assert.deepEqual(formatAnnotations(result), [
+    `${CVE_TITLE}CVE-2026-137197 en cross-spawn 7.1.0 → corrige 7.1.1 (pnpm-lock.yaml)`,
+    `${CVE_TITLE}CVE-2026-90001 en sin-parche 1.0.0 → sin versión corregida (pnpm-lock.yaml)`,
+  ]);
+});
+
+test("annotating never changes what blocks: counts and retained IDs stay as before", async () => {
+  const result = await evaluateTrivyReport(await readFixture("trivy-cross-spawn-blocking.json"), FLOOR);
+  assert.equal(result.blocking, 3);
+  assert.deepEqual(result.retained, ["CVE-2026-137197", "CVE-2026-90001", "CVE-2026-137197"]);
+  const mixed = await evaluateTrivyReport(await readFixture("trivy-secret-misconfiguration.json"), FLOOR);
+  assert.equal(mixed.blocking, 2);
+  assert.deepEqual(mixed.retained, []);
+  assert.deepEqual(mixed.retainedDetails, []);
+});
+
+test("empty or missing FixedVersion says there is no fixed version; missing InstalledVersion is explicit", async () => {
+  const input = report([{
+    Target: "pnpm-lock.yaml", Class: "lang-pkgs", Type: "pnpm",
+    Vulnerabilities: [
+      { VulnerabilityID: "CVE-2026-90020", PkgName: "vacia", InstalledVersion: "1.0.0", FixedVersion: "", Severity: "HIGH" },
+      { VulnerabilityID: "CVE-2026-90021", PkgName: "ausente", InstalledVersion: "1.0.0", Severity: "HIGH" },
+      { VulnerabilityID: "CVE-2026-90022", PkgName: "sin-instalada", FixedVersion: "3.0.0", Severity: "HIGH" },
+      { VulnerabilityID: "CVE-2026-90023", PkgName: "varias", InstalledVersion: "1.0.0", FixedVersion: "1.0.1, 2.0.0-rc.1", Severity: "HIGH" },
+    ],
+  }]);
+  const result = await evaluateTrivyReport(input, FLOOR);
+  assert.deepEqual(formatAnnotations(result), [
+    `${CVE_TITLE}CVE-2026-90020 en vacia 1.0.0 → sin versión corregida (pnpm-lock.yaml)`,
+    `${CVE_TITLE}CVE-2026-90021 en ausente 1.0.0 → sin versión corregida (pnpm-lock.yaml)`,
+    `${CVE_TITLE}CVE-2026-90022 en sin-instalada versión desconocida → corrige 3.0.0 (pnpm-lock.yaml)`,
+    `${CVE_TITLE}CVE-2026-90023 en varias 1.0.0 → corrige 1.0.1, 2.0.0-rc.1 (pnpm-lock.yaml)`,
+  ]);
+});
+
+test("annotations deduplicate by id, package and installed version; the JSON keeps every lockfile", async () => {
+  const result = await evaluateTrivyReport(await readFixture("trivy-cross-spawn-blocking.json"), FLOOR);
+  const crossSpawn = formatAnnotations(result).filter((line) => line.includes("cross-spawn"));
+  assert.equal(crossSpawn.length, 1);
+  assert.deepEqual(autofixEntries(result).map((entry) => [entry.pkg, entry.target]), [
+    ["cross-spawn", "pnpm-lock.yaml"],
+    ["sin-parche", "pnpm-lock.yaml"],
+    ["cross-spawn", "apps/web/pnpm-lock.yaml"],
+  ]);
+});
+
+test("at most 10 error annotations, then one summary notice with the remainder", async () => {
+  const exactly = formatAnnotations(await evaluateTrivyReport(pnpmFindings(10), FLOOR));
+  assert.equal(exactly.length, 10);
+  assert.ok(exactly.every((line) => line.startsWith(CVE_TITLE)));
+
+  const over = formatAnnotations(await evaluateTrivyReport(pnpmFindings(12), FLOOR));
+  assert.equal(over.length, 11);
+  assert.ok(over.slice(0, 10).every((line) => line.startsWith(CVE_TITLE)));
+  assert.equal(over[10], "::notice title=CVE bloqueante::y 2 CVE bloqueante(s) más sin anotar (límite de 10 anotaciones por paso)");
+});
+
+test("the count-only secrets annotation shares the 10-annotation budget", async () => {
+  const secrets = await readFixture("trivy-secret-misconfiguration.json");
+  const lines = formatAnnotations(await evaluateTrivyReport(report([...secrets.Results, ...pnpmFindings(12).Results]), FLOOR));
+  assert.equal(lines.filter((line) => line.startsWith("::error ")).length, 10);
+  assert.match(lines[0], /^::error title=Secretos y misconfiguraciones bloqueantes::1 secreto\(s\) y 1 misconfiguración\(es\)/);
+  assert.equal(lines.at(-1), "::notice title=CVE bloqueante::y 3 CVE bloqueante(s) más sin anotar (límite de 10 anotaciones por paso)");
+});
+
+test("secrets and misconfigurations produce one annotation with counts and no matched content", async () => {
+  const input = report([
+    { Target: "deploy.sh", Class: "secret", Secrets: [{ RuleID: "regla-secreta-xyz", Severity: "CRITICAL", Title: "titulo-xyz", Match: "AKIAFAKEFAKEFAKEFAKE", Code: { Lines: [{ Content: "clave=AKIAFAKEFAKEFAKEFAKE" }] } }] },
+    { Target: "Dockerfile", Class: "config", Type: "dockerfile", Misconfigurations: [
+      { ID: "DS-9999", Severity: "HIGH", Status: "FAIL", Message: "mensaje-xyz" },
+      { ID: "DS-9998", Severity: "CRITICAL", Status: "FAIL", Message: "mensaje-xyz" },
+    ] },
+  ]);
+  const result = await evaluateTrivyReport(input, FLOOR);
+  const lines = formatAnnotations(result);
+  assert.deepEqual(lines, ["::error title=Secretos y misconfiguraciones bloqueantes::1 secreto(s) y 2 misconfiguración(es) con severidad bloqueante; el contenido no se muestra"]);
+  for (const leaked of ["AKIA", "regla-secreta", "titulo-xyz", "DS-999", "mensaje-xyz", "deploy.sh", "Dockerfile"]) {
+    assert.ok(!lines.join("\n").includes(leaked), leaked);
+  }
+  assert.equal(result.blocking, 3);
+});
+
+test("a clean report produces no annotations", async () => {
+  const result = await evaluateTrivyReport(await readFixture("trivy-empty.json"), FLOOR);
+  assert.deepEqual(formatAnnotations(result), []);
+  assert.deepEqual(autofixEntries(result), []);
+});
+
+test("malicious package, version and target values cannot inject workflow commands", async () => {
+  const result = await evaluateTrivyReport(await readFixture("trivy-malicious-package-name.json"), FLOOR);
+  const lines = formatAnnotations(result);
+  assert.equal(lines.length, 3);
+  assert.equal(
+    lines[0],
+    `${CVE_TITLE}CVE-2026-90010 en evil?0Aset-output?name?pwned1 1.0.0?0Aadd-maskx → corrige 2.0.0?0Astop-commandsx (evil/pnpm-lock.yaml?debugobjetivo)`,
+  );
+  for (const line of lines) {
+    assert.match(line, /^::error title=CVE bloqueante::CVE-2026-\d+ en [^\r\n]+$/);
+    const message = line.slice(CVE_TITLE.length);
+    assert.ok(!message.includes("::"), message);
+    assert.ok(!message.includes("%"), message);
+  }
+  const long = lines[2].match(/ en (\S+) 1\.0\.0 /);
+  assert.equal(long[1].length, 120);
+  assert.ok(long[1].endsWith("…"));
+  assert.equal(result.blocking, 3);
+});
+
+test("workflow-command escaping encodes percent, CR and LF", () => {
+  assert.equal(escapeWorkflowData("100%\r\nfin"), "100%25%0D%0Afin");
+  assert.equal(escapeWorkflowData("a%0Ab"), "a%250Ab");
+});
+
+test("the CLI prints the unchanged gate line first, then annotations; exit code is 1 when blocking", () => {
+  const run = runGate(["--report", fixturePath("trivy-cross-spawn-blocking.json"), "--severity", "HIGH,CRITICAL"]);
+  assert.equal(run.status, 1, run.stderr);
+  assert.deepEqual(run.stdout.trimEnd().split("\n"), [
+    "Trivy gate: 3 blocking; 0 withdrawn advisory finding(s) suppressed; retained IDs: CVE-2026-137197,CVE-2026-90001.",
+    `${CVE_TITLE}CVE-2026-137197 en cross-spawn 7.1.0 → corrige 7.1.1 (pnpm-lock.yaml)`,
+    `${CVE_TITLE}CVE-2026-90001 en sin-parche 1.0.0 → sin versión corregida (pnpm-lock.yaml)`,
+  ]);
+});
+
+test("the CLI only ever emits its own gate line and error/notice annotations for hostile input", () => {
+  const run = runGate(["--report", fixturePath("trivy-malicious-package-name.json"), "--severity", "HIGH,CRITICAL"]);
+  assert.equal(run.status, 1, run.stderr);
+  const lines = run.stdout.trimEnd().split("\n");
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Trivy gate: 3 blocking;/);
+  for (const line of lines.slice(1)) assert.ok(line.startsWith(CVE_TITLE), line);
+});
+
+test("--json-out writes the retained vulnerability findings and changes neither stdout nor exit code", async () => {
+  await withTempDir(async (dir) => {
+    const reportArgs = ["--report", fixturePath("trivy-cross-spawn-blocking.json"), "--severity", "HIGH,CRITICAL"];
+    const plain = runGate(reportArgs, { cwd: dir });
+    assert.deepEqual(await readdir(dir), []);
+
+    const jsonPath = join(dir, "findings.json");
+    const withJson = runGate([...reportArgs, "--json-out", jsonPath], { cwd: dir });
+    assert.equal(withJson.status, plain.status);
+    assert.equal(withJson.status, 1);
+    assert.equal(withJson.stdout, plain.stdout);
+    assert.deepEqual(JSON.parse(await readFile(jsonPath, "utf8")), [
+      { id: "CVE-2026-137197", pkg: "cross-spawn", installed: "7.1.0", fixed: "7.1.1", target: "pnpm-lock.yaml" },
+      { id: "CVE-2026-90001", pkg: "sin-parche", installed: "1.0.0", fixed: "", target: "pnpm-lock.yaml" },
+      { id: "CVE-2026-137197", pkg: "cross-spawn", installed: "7.1.0", fixed: "7.1.1", target: "apps/web/pnpm-lock.yaml" },
+    ]);
+  });
+});
+
+test("--json-out writes an empty list for a clean report and keeps exit code 0; secrets are never listed", async () => {
+  await withTempDir(async (dir) => {
+    const cleanPath = join(dir, "clean.json");
+    const clean = runGate(["--json-out", cleanPath, "--report", fixturePath("trivy-empty.json"), "--severity", "HIGH,CRITICAL"]);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.deepEqual(JSON.parse(await readFile(cleanPath, "utf8")), []);
+
+    const secretsPath = join(dir, "secrets.json");
+    const secrets = runGate(["--report", fixturePath("trivy-secret-misconfiguration.json"), "--severity", "HIGH,CRITICAL", "--json-out", secretsPath]);
+    assert.equal(secrets.status, 1, secrets.stderr);
+    assert.deepEqual(JSON.parse(await readFile(secretsPath, "utf8")), []);
+    assert.match(secrets.stdout, /^Trivy gate: 2 blocking;/);
+  });
+});
+
+test("--json-out values are restricted to a safe charset", async () => {
+  await withTempDir(async (dir) => {
+    const jsonPath = join(dir, "findings.json");
+    const run = runGate(["--report", fixturePath("trivy-malicious-package-name.json"), "--severity", "HIGH,CRITICAL", "--json-out", jsonPath]);
+    assert.equal(run.status, 1, run.stderr);
+    const entries = JSON.parse(await readFile(jsonPath, "utf8"));
+    assert.equal(entries.length, 3);
+    for (const entry of entries) {
+      assert.deepEqual(Object.keys(entry), ["id", "pkg", "installed", "fixed", "target"]);
+      for (const value of Object.values(entry)) {
+        assert.match(value, /^[A-Za-z0-9._+~@/:, ?…-]*$/);
+        assert.ok(!value.includes("::"), value);
+      }
+    }
+  });
+});
+
+test("the CLI rejects unknown, repeated or valueless flags and missing required ones", () => {
+  const reportPath = fixturePath("trivy-empty.json");
+  for (const args of [
+    ["--report", reportPath, "--severity", "HIGH,CRITICAL", "--json-out"],
+    ["--report", reportPath, "--severity", "HIGH,CRITICAL", "--json-out", ""],
+    ["--report", reportPath, "--severity", "HIGH,CRITICAL", "--extra", "x"],
+    ["--report", reportPath, "--report", reportPath, "--severity", "HIGH,CRITICAL"],
+    ["--report", reportPath],
+    ["--severity", "HIGH,CRITICAL"],
+    ["--report", reportPath, "--severity", "LOW"],
+  ]) {
+    const run = runGate(args);
+    assert.equal(run.status, 1, args.join(" "));
+    assert.match(run.stderr, /::error::Trivy report gate failed closed/);
+    assert.equal(run.stdout, "");
+  }
 });
