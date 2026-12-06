@@ -63,6 +63,18 @@ mutations=(
   'convergencia sin github.token|reusable-deploy-convergence.yml|GITHUB_TOKEN: ${{ github.token }}|GITHUB_TOKEN: ${{ inputs.label }}|debe recibir GITHUB_TOKEN de github.token'
   'convergencia no ejecuta el script|reusable-deploy-convergence.yml|scripts/deploy-convergence.mjs|scripts/otro.mjs|debe ejecutar scripts/deploy-convergence.mjs'
   'convergencia interpola un input en run|reusable-deploy-convergence.yml|run: node .gundo-workflows/scripts/deploy-convergence.mjs|run: node .gundo-workflows/scripts/deploy-convergence.mjs ${{ inputs.health_url }}|interpola'
+  # Vigilante de programados en rojo: mismo contrato cerrado que el de convergencia.
+  'programados en rojo con actions: write|reusable-scheduled-red-streak.yml|  actions: read|  actions: write|El vigilante de programados en rojo solo puede usar permissions'
+  'programados en rojo con contents: write|reusable-scheduled-red-streak.yml|  contents: read|  contents: write|El vigilante de programados en rojo solo puede usar permissions'
+  'programados en rojo sin issues: write|reusable-scheduled-red-streak.yml|  issues: write|  issues: read|El vigilante de programados en rojo solo puede usar permissions'
+  'programados en rojo con permissions a nivel de job|reusable-scheduled-red-streak.yml|    timeout-minutes: 5|    permissions: write-all|El vigilante de programados en rojo solo puede usar permissions'
+  'programados en rojo con un permiso en lugar de actions|reusable-scheduled-red-streak.yml|  actions: read|  pull-requests: write|El vigilante de programados en rojo solo puede usar permissions'
+  'programados en rojo con id-token|reusable-scheduled-red-streak.yml|timeout-minutes: 5|id-token: write|no puede usar credenciales de nube'
+  'programados en rojo con un secreto|reusable-scheduled-red-streak.yml|{{ github.token }}|{{ secrets.DEPLOY_KEY }}|no puede usar credenciales de nube'
+  'programados en rojo con login de nube|reusable-scheduled-red-streak.yml|name: Checkout gundo-workflows scripts|uses: google-github-actions/auth@v3|no puede usar credenciales de nube'
+  'programados en rojo sin github.token|reusable-scheduled-red-streak.yml|GITHUB_TOKEN: ${{ github.token }}|GITHUB_TOKEN: ${{ inputs.label }}|debe recibir GITHUB_TOKEN de github.token'
+  'programados en rojo no ejecuta el script|reusable-scheduled-red-streak.yml|scripts/scheduled-red-streak.mjs|scripts/otro.mjs|debe ejecutar scripts/scheduled-red-streak.mjs'
+  'programados en rojo interpola un input en run|reusable-scheduled-red-streak.yml|run: node .gundo-workflows/scripts/scheduled-red-streak.mjs|run: node .gundo-workflows/scripts/scheduled-red-streak.mjs ${{ inputs.label }}|interpola'
 )
 
 for mutation in "${mutations[@]}"; do

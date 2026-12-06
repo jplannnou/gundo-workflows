@@ -1,0 +1,36 @@
+# Vigilante de workflows programados en rojo: copiar a `.github/workflows/` del
+# repo, en la RAMA POR DEFECTO (GitHub solo dispara `schedule` desde ella). Un
+# solo caller por repo vigila TODOS sus workflows con `schedule`.
+#
+# Los tres permisos son obligatorios: un reusable solo puede recortar los del
+# llamador, nunca ampliarlos. Sin credenciales de nube ni secretos: usa solo el
+# GITHUB_TOKEN del propio repo.
+name: Scheduled red streak
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Diagnostica sin abrir, actualizar ni cerrar issues"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  red-streak:
+    uses: jplannnou/gundo-workflows/.github/workflows/reusable-scheduled-red-streak.yml@v1
+    with:
+      # Opcional: por defecto gundo-light (solo HTTP y gh api).
+      runner-label: gundo-light
+      # Avisa con 3 fallos programados seguidos y 72 horas en rojo.
+      min_failures: 3
+      min_red_hours: 72
+      # Workflows que no se vigilan (nombre, ruta o nombre de fichero).
+      ignore_workflows: ""
+      dry_run: ${{ inputs.dry_run == true }}
