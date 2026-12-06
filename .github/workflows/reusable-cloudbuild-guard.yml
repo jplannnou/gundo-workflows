@@ -1,0 +1,69 @@
+name: Reusable Cloud Build guard
+
+# Contratos de los cloudbuild*.yaml del repo que llama. Hoy, uno: ningún paso
+# puede leer un archivo que otro paso escribe justo antes de salir con error
+# (rescate muerto; ver scripts/cloudbuild-dead-rescue-guard.mjs). Opt-in: cada
+# repo lo llama desde su CI cuando su cloudbuild ya cumple.
+
+on:
+  workflow_call:
+    inputs:
+      runner-label:
+        description: "Local runner fleet label: gundo-local or jp-local"
+        type: string
+        required: true
+      files:
+        description: "Space-separated globs, relative to the repository root"
+        type: string
+        default: "cloudbuild*.yaml cloudbuild*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  cloudbuild-guard:
+    runs-on: [self-hosted, "${{ inputs.runner-label }}"]
+    timeout-minutes: 5
+    env:
+      # Versión exacta: la CLI de `yaml` convierte el cloudbuild a JSON para la
+      # guarda, que no tiene dependencias.
+      YAML_CLI_VERSION: "2.9.1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Check out gundo-workflows Cloud Build guard
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: jplannnou/gundo-workflows
+          ref: v1
+          path: .gundo-workflows
+          persist-credentials: false
+
+      - name: No dead rescue steps
+        shell: bash
+        env:
+          FILES: ${{ inputs.files }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          checked=0
+          status=0
+          # Globs sin comillas a propósito: los expande el shell.
+          # shellcheck disable=SC2086
+          for file in $FILES; do
+            [ -f "$file" ] || continue
+            json="$work/$(basename "$file").json"
+            npx --yes "yaml@${YAML_CLI_VERSION}" --json --single < "$file" > "$json"
+            node .gundo-workflows/scripts/cloudbuild-dead-rescue-guard.mjs --label "$file" "$json" || status=1
+            checked=$((checked + 1))
+          done
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::Ningún archivo coincide con '$FILES': la guarda no comprobaría nada"
+            exit 1
+          fi
+          exit "$status"
