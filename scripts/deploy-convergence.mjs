@@ -35,6 +35,9 @@ const MAX_COMMIT_LOOKUPS = 25;
 const COMPARE_FILE_CAP = 300;
 const MAX_LISTED_JOBS = 12;
 const MAX_LISTED_QUEUED = 5;
+// Un commit puede tener varios Deploy (p. ej. uno por cada workflow que lo
+// dispara por `workflow_run`). Se analizan como mucho estos, los mas recientes.
+const MAX_DEPLOY_RUNS = 5;
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -434,10 +437,36 @@ async function oldestRelevantCommit({ gh, repo, commits, isIgnored, hasIgnore })
 // Causa: ejecuciones de Actions del commit
 // ---------------------------------------------------------------------------
 
-const latestRun = (runs, name) =>
+// El `name` de un run NO es el nombre del workflow: si el workflow declara
+// `run-name`, la API devuelve ahi el titulo del run («Deploy · CI · <sha>»).
+// Por eso cada nombre configurado se resuelve a los ids de workflow que lo
+// llevan (o cuya ruta coincide) y los runs se emparejan por `workflow_id`.
+async function resolveWorkflows({ gh, repo, names }) {
+  const { data } = await gh.get(`/repos/${repo}/actions/workflows?per_page=100`, "listando los workflows del repo");
+  const workflows = Array.isArray(data?.workflows) ? data.workflows : [];
+  const ids = new Map();
+  for (const name of names) {
+    const matching = workflows
+      .filter((workflow) => (typeof workflow?.name === "string" && workflow.name.trim() === name) || workflow?.path === name)
+      .map((workflow) => Number(workflow.id))
+      .filter(Number.isSafeInteger);
+    ids.set(name, new Set(matching));
+  }
+  return ids;
+}
+
+const runsOf = (runs, ids) =>
   runs
-    .filter((run) => typeof run?.name === "string" && run.name.trim() === name)
-    .sort((a, b) => (parseDate(b.created_at) ?? 0) - (parseDate(a.created_at) ?? 0))[0];
+    .filter((run) => ids?.has(Number(run?.workflow_id)))
+    .sort((a, b) => (parseDate(b.created_at) ?? 0) - (parseDate(a.created_at) ?? 0));
+
+const latestRun = (runs, ids) => runsOf(runs, ids)[0];
+
+// Con varios Deploy para la cabeza se cuenta el que mejor explica el estado:
+// uno en curso decide; uno que promovio pesa mas que uno que fallo; y un verde
+// falso (p. ej. el Deploy que dispara un workflow hermano y se salta la
+// promocion) solo es la causa si no hay otro. A igualdad, el mas reciente.
+const DEPLOY_PRIORITY = { "in-progress": 0, queued: 0, waiting: 0, "green-not-serving": 1, failed: 2, "false-green": 3 };
 
 function stateText(run) {
   if (!run) return "sin ejecución para este commit";
@@ -477,7 +506,7 @@ function analyzeDeploy({ run, jobs, now, repo, name }) {
   const link = runLink(repo, run.id);
   const started = parseDate(run.run_started_at) ?? parseDate(run.created_at);
   const since = started === null ? "" : ` desde ${isoUtc(started)} (${minutesBetween(started, now)} min)`;
-  const header = `Última ejecución de ${label}: ${link} — evento ${code(run.event, 30)}, estado ${code(stateText(run), 60)}${since}`;
+  const header = `Ejecución de ${label}: ${link} — evento ${code(run.event, 30)}, estado ${code(stateText(run), 60)}${since}`;
   const key = `${run.id}:${run.run_attempt ?? 1}:${run.status}:${run.conclusion ?? ""}`;
 
   if (run.status !== "completed") {
@@ -570,20 +599,40 @@ async function diagnose({ branch, gh, repo, head, config, now }) {
     "listando las ejecuciones del commit",
   );
   const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+  const workflowIds = await resolveWorkflows({ gh, names: [config.deployWorkflow, ...config.certifying], repo });
 
-  const certifying = config.certifying.map((name) => ({ name, run: latestRun(runs, name) }));
-  const deployRun = latestRun(runs, config.deployWorkflow);
+  const certifying = config.certifying.map((name) => ({ name, run: latestRun(runs, workflowIds.get(name)) }));
 
-  let jobs = [];
-  if (deployRun && Number.isSafeInteger(Number(deployRun.id))) {
-    const response = await gh.get(
-      `/repos/${repo}/actions/runs/${Number(deployRun.id)}/jobs?filter=latest&per_page=100`,
-      "listando los jobs del Deploy",
-    );
-    jobs = Array.isArray(response.data?.jobs) ? response.data.jobs : [];
+  const analyzed = [];
+  for (const deployRun of runsOf(runs, workflowIds.get(config.deployWorkflow)).slice(0, MAX_DEPLOY_RUNS)) {
+    let jobs = [];
+    if (Number.isSafeInteger(Number(deployRun.id))) {
+      const response = await gh.get(
+        `/repos/${repo}/actions/runs/${Number(deployRun.id)}/jobs?filter=latest&per_page=100`,
+        "listando los jobs del Deploy",
+      );
+      jobs = Array.isArray(response.data?.jobs) ? response.data.jobs : [];
+    }
+    analyzed.push({ deploy: analyzeDeploy({ jobs, name: config.deployWorkflow, now, repo, run: deployRun }), run: deployRun });
   }
-
-  const deploy = analyzeDeploy({ jobs, name: config.deployWorkflow, now, repo, run: deployRun });
+  // `analyzed` va del mas reciente al mas antiguo y el sort es estable.
+  const ranked = [...analyzed].sort(
+    (a, b) => (DEPLOY_PRIORITY[a.deploy.kind] ?? 9) - (DEPLOY_PRIORITY[b.deploy.kind] ?? 9),
+  );
+  const deploy = ranked[0]?.deploy ?? analyzeDeploy({ jobs: [], name: config.deployWorkflow, now, repo, run: undefined });
+  if (ranked.length > 1) {
+    const others = ranked
+      .slice(1)
+      .map((entry) => `${runLink(repo, entry.run.id)} (evento ${code(entry.run.event, 30)}, ${code(stateText(entry.run), 60)})`);
+    deploy.details.push(
+      `Hay ${ranked.length} ejecuciones de ${code(config.deployWorkflow, 80)} para este commit; arriba, la que explica el estado. Las otras: ${others.join(", ")}`,
+    );
+  }
+  if ((workflowIds.get(config.deployWorkflow)?.size ?? 0) === 0) {
+    deploy.details.push(
+      `No hay ningún workflow llamado ${code(config.deployWorkflow, 80)} en el repo: revisa \`deploy_workflow\` en el llamador.`,
+    );
+  }
 
   // Sin Deploy para la cabeza, lo primero que hay que mirar es la certificación.
   if (deploy.kind === "no-deploy-run") {
@@ -595,20 +644,20 @@ async function diagnose({ branch, gh, repo, head, config, now }) {
     }
     // Contexto: el ultimo Deploy de la rama, por si la cabeza es solo docs y el
     // deploy pendiente es de un commit anterior.
-    const last = await lastDeployOfBranch({ branch, config, gh, now, repo });
+    const last = await lastDeployOfBranch({ branch, config, gh, ids: workflowIds.get(config.deployWorkflow), now, repo });
     if (last) deploy.details.push(last);
   }
 
   return { certifying, deploy };
 }
 
-async function lastDeployOfBranch({ branch, config, gh, now, repo }) {
+async function lastDeployOfBranch({ branch, config, gh, ids, now, repo }) {
   const { data } = await gh.get(
     `/repos/${repo}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=50&exclude_pull_requests=true`,
     "listando las ejecuciones recientes de la rama",
   );
   const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
-  const run = latestRun(runs, config.deployWorkflow);
+  const run = latestRun(runs, ids);
   if (!run) return "";
   const created = parseDate(run.created_at);
   const age = created === null ? "" : `, hace ${minutesBetween(created, now)} min`;

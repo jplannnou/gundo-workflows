@@ -33,6 +33,14 @@ const ago = (minutes) => new Date(NOW - minutes * 60_000).toISOString().replace(
 const commit = (sha, minutes) => ({ sha, commit: { committer: { date: ago(minutes) } } });
 
 let nextRunId = 5000;
+// Workflows del repo simulado. El `name` de un run es su titulo (run-name), que
+// puede no coincidir con el del workflow: el script empareja por workflow_id.
+const WORKFLOWS = [
+  { id: 101, name: "CI", path: ".github/workflows/ci.yml" },
+  { id: 102, name: "Seguridad privada", path: ".github/workflows/private-security.yml" },
+  { id: 103, name: "Deploy", path: ".github/workflows/deploy.yml" },
+];
+const workflowId = (name) => WORKFLOWS.find((workflow) => workflow.name === name)?.id ?? 999;
 const workflowRun = (name, over = {}) => ({
   conclusion: "success",
   created_at: ago(100),
@@ -40,6 +48,7 @@ const workflowRun = (name, over = {}) => ({
   head_sha: HEAD,
   id: nextRunId++,
   name,
+  workflow_id: workflowId(name),
   run_attempt: 1,
   run_started_at: ago(100),
   status: "completed",
@@ -73,6 +82,7 @@ function world(over = {}) {
     repoStatus: 200,
     requests: [],
     runs: [workflowRun("CI"), workflowRun("Seguridad privada")],
+    workflows: WORKFLOWS,
     writes: [],
     ...over,
   };
@@ -113,6 +123,9 @@ function world(over = {}) {
     m = path.match(/^\/repos\/acme\/svc\/commits\/([0-9a-f]{40})$/);
     if (method === "GET" && m) {
       return json({ files: w.commitFiles[m[1]] ?? [{ filename: "src/other.ts" }], sha: m[1] });
+    }
+    if (method === "GET" && path === `${base}/actions/workflows`) {
+      return json({ total_count: w.workflows.length, workflows: w.workflows });
     }
     if (method === "GET" && path === `${base}/actions/runs`) {
       return json({ workflow_runs: u.searchParams.has("head_sha") ? w.runs : w.branchRuns });
@@ -323,6 +336,63 @@ test("verde falso: el run entero omitido (skipped)", async () => {
   const { result } = await exec(w);
   assert.equal(result.kind, "false-green");
   assert.ok(created(w).body.body.includes("Deploy omitido (skipped) sin promover"));
+});
+
+// El `name` de un run es su run-name («Deploy · CI · <sha>»), no el del
+// workflow: emparejar por nombre daba «no hay Deploy» con Deploy presente
+// (06-dic-2026, en el primer dry-run real contra payments).
+test("Deploy con run-name dinamico: se empareja por workflow_id, no por el titulo del run", async () => {
+  const deploy = workflowRun("Deploy", { event: "workflow_run", name: `Deploy · CI · ${HEAD}` });
+  const w = world({
+    jobs: { [deploy.id]: [job("Gate", "success"), job("Promote to Cloud Run", "skipped")] },
+    runs: [workflowRun("CI", { name: "fix: algo" }), workflowRun("Seguridad privada"), deploy],
+  });
+  const { result } = await exec(w);
+  assert.equal(result.kind, "false-green");
+  const body = created(w).body.body;
+  assert.ok(body.includes(`/actions/runs/${deploy.id}`), body);
+  assert.ok(/`CI`: `completed \/ success`/.test(body), "CI con run-name tambien certifica");
+});
+
+test("un run de otro workflow con el mismo titulo no cuenta como Deploy", async () => {
+  const impostor = { ...workflowRun("Deploy", { conclusion: "failure" }), workflow_id: 999 };
+  const w = world({ runs: [workflowRun("CI"), workflowRun("Seguridad privada"), impostor] });
+  assert.equal((await exec(w)).result.kind, "no-deploy-run");
+});
+
+test("dos Deploy para la cabeza: el verde falso mas reciente no tapa el fallo del otro", async () => {
+  const failed = workflowRun("Deploy", { conclusion: "failure", created_at: ago(90), event: "workflow_run" });
+  const falseGreen = workflowRun("Deploy", { created_at: ago(80), event: "workflow_run" });
+  const w = world({
+    jobs: {
+      [failed.id]: [job("Verify current main revision", "failure", { steps: [{ conclusion: "failure", name: "Exact SHA" }] })],
+      [falseGreen.id]: [job("Verify current main revision", "success"), job("Canary deploy", "skipped")],
+    },
+    runs: [workflowRun("CI"), workflowRun("Seguridad privada"), falseGreen, failed],
+  });
+  const { result } = await exec(w);
+  assert.equal(result.kind, "failed");
+  const body = created(w).body.body;
+  assert.ok(body.includes(`/actions/runs/${failed.id}`));
+  assert.ok(body.includes("Hay 2 ejecuciones de `Deploy` para este commit"), body);
+  assert.ok(body.includes(`/actions/runs/${falseGreen.id}`), "lista el otro run");
+});
+
+test("dos Deploy para la cabeza: el que sigue en curso decide", async () => {
+  const falseGreen = workflowRun("Deploy", { created_at: ago(30), event: "workflow_run" });
+  const running = workflowRun("Deploy", { conclusion: null, created_at: ago(40), status: "in_progress" });
+  const w = world({
+    jobs: { [falseGreen.id]: [job("Canary deploy", "skipped")], [running.id]: [] },
+    runs: [workflowRun("CI"), workflowRun("Seguridad privada"), falseGreen, running],
+  });
+  assert.equal((await exec(w)).result.kind, "in-progress");
+});
+
+test("deploy_workflow que no existe en el repo: el issue lo dice", async () => {
+  const w = world({ workflows: WORKFLOWS.filter((workflow) => workflow.name !== "Deploy") });
+  const { result } = await exec(w);
+  assert.equal(result.kind, "no-deploy-run");
+  assert.ok(created(w).body.body.includes("No hay ningún workflow llamado `Deploy` en el repo"));
 });
 
 test("paso fallido en el gate de SHA exacto: job > paso", async () => {
