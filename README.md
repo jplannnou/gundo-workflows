@@ -8,6 +8,7 @@ Reusable GitHub Actions workflows and templates for the Gundo platform. One plac
 |---|---|
 | `.github/workflows/reusable-ci.yml` | Lint + typecheck + build + tests + Trivy scan for any pnpm monorepo |
 | `.github/workflows/reusable-private-security.yml` | Free private-repo gate: Trivy + Gitleaks on self-hosted runners only |
+| `.github/workflows/reusable-cloudbuild-guard.yml` | Contracts on the caller's `cloudbuild*.yaml`: no dead rescue steps (opt-in) |
 | `.github/workflows/reusable-build-sign.yml` | Build Docker image → push to Artifact Registry → Cosign sign → SPDX SBOM |
 | `.github/workflows/reusable-deploy-cloudrun.yml` | Canary deploy to Cloud Run with SLO-watched auto-rollback |
 | `.github/workflows/reusable-deploy-firebase.yml` | Firebase Hosting deploy using WIF (no JSON keys) |
@@ -116,6 +117,18 @@ jobs:
 ```
 
 The reusable workflow always adds the `self-hosted` label, does not upload private SARIF, and uses no paid security service. Trivy gates critical dependency and configuration findings plus secrets in current files; the open-source Gitleaks CLI scans Git history. A failed scan creates or updates one repository issue, then leaves the check red. Tool releases and third-party actions are versioned and checksum/SHA verified.
+
+### Cloud Build guard
+
+```yaml
+jobs:
+  cloudbuild-guard:
+    uses: jplannnou/gundo-workflows/.github/workflows/reusable-cloudbuild-guard.yml@v1
+    with:
+      runner-label: gundo-local
+```
+
+Fails when a step reads a `/workspace` file that another step writes only right before exiting non-zero. Cloud Build starts no further step after a failure without `allowFailure`, so that reader (a "handle conflict" or "retry" step) never runs. Fix it by removing the rescue or by resolving the problem before the failing step. Enable it once the repo's `cloudbuild*.yaml` passes: `scripts/cloudbuild-dead-rescue-guard.mjs` runs locally on a JSON copy (`npx yaml@2.9.1 --json --single < cloudbuild.yaml`).
 
 ## Versioning
 
