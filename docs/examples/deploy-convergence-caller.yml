@@ -9,7 +9,7 @@ name: Deploy convergence
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -26,7 +26,8 @@ jobs:
   convergence:
     uses: jplannnou/gundo-workflows/.github/workflows/reusable-deploy-convergence.yml@v1
     with:
-      runner-label: gundo-local
+      # Opcional: por defecto gundo-light (solo HTTP y gh api).
+      runner-label: gundo-light
       # Debe devolver el SHA completo de 40 caracteres del commit que corre.
       health_url: https://servicio.example.com/health
       sha_field: commit

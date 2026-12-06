@@ -127,7 +127,7 @@ fi
 # Vigilante de convergencia de deploy: corre en el repo del llamador con SU
 # GITHUB_TOKEN y nada mas. Si un dia gana `id-token`, un secreto o un login de
 # nube, deja de ser un vigilante inofensivo y pasa a ser una puerta a produccion
-# que corre cada 15 minutos; por eso el contrato es cerrado y no una lista negra
+# que corre cada 30 minutos; por eso el contrato es cerrado y no una lista negra
 # de permisos. Se ignoran los comentarios, que es donde se explica el porque.
 CONVERGENCE_WORKFLOW="${CONVERGENCE_WORKFLOW:-.github/workflows/reusable-deploy-convergence.yml}"
 if [[ ! -f "$CONVERGENCE_WORKFLOW" ]]; then

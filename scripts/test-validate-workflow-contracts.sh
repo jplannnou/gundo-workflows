@@ -57,7 +57,7 @@ mutations=(
   # Vigilante de convergencia: contrato cerrado de permisos y sin credenciales.
   'convergencia con actions: write|reusable-deploy-convergence.yml|  actions: read|  actions: write|El vigilante de convergencia solo puede usar permissions'
   'convergencia sin issues: write|reusable-deploy-convergence.yml|  issues: write|  issues: read|El vigilante de convergencia solo puede usar permissions'
-  'convergencia con id-token|reusable-deploy-convergence.yml|timeout-minutes: 10|id-token: write|no puede usar credenciales de nube'
+  'convergencia con id-token|reusable-deploy-convergence.yml|timeout-minutes: 5|id-token: write|no puede usar credenciales de nube'
   'convergencia con un secreto|reusable-deploy-convergence.yml|{{ github.token }}|{{ secrets.DEPLOY_KEY }}|no puede usar credenciales de nube'
   'convergencia con login de nube|reusable-deploy-convergence.yml|name: Checkout gundo-workflows scripts|uses: google-github-actions/auth@v3|no puede usar credenciales de nube'
   'convergencia sin github.token|reusable-deploy-convergence.yml|GITHUB_TOKEN: ${{ github.token }}|GITHUB_TOKEN: ${{ inputs.label }}|debe recibir GITHUB_TOKEN de github.token'

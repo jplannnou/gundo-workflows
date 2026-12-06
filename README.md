@@ -137,7 +137,7 @@ Fails when a step reads a `/workspace` file that another step writes only right 
 name: Deploy convergence
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -149,7 +149,7 @@ jobs:
   convergence:
     uses: jplannnou/gundo-workflows/.github/workflows/reusable-deploy-convergence.yml@v1
     with:
-      runner-label: gundo-local
+      runner-label: gundo-light                # optional; defaults to gundo-light
       health_url: https://servicio.example.com/health
       sha_field: commit                       # dotted path to the full SHA in the health JSON
       deploy_workflow: Deploy
@@ -160,7 +160,7 @@ jobs:
         **/*.md
 ```
 
-Every 15 minutes it reads the commit the service reports at `health_url` and the head of the default branch. It is converged when they are equal, when the head is already contained in what is served, or when every file that differs matches `ignore_paths`. Otherwise, once the oldest undeployed relevant commit is older than `grace_minutes`, it opens (or updates) **one** issue labelled `deploy-sin-converger` that names the cause from the runs of the head SHA: a green `Deploy` that never promoted (the `workflow_run` gate skipped, so the green is false), the job and step that failed (exact-SHA gate, Cloud Build after approval), a runner queue since a given time, a certifying workflow that is not green, or no `Deploy` run at all. When the service converges it comments and closes that issue. An unreadable health endpoint counts as not converged and the issue says so.
+Every 30 minutes it reads the commit the service reports at `health_url` and the head of the default branch. It is converged when they are equal, when the head is already contained in what is served, or when every file that differs matches `ignore_paths`. Otherwise, once the oldest undeployed relevant commit is older than `grace_minutes`, it opens (or updates) **one** issue labelled `deploy-sin-converger` that names the cause from the runs of the head SHA: a green `Deploy` that never promoted (the `workflow_run` gate skipped, so the green is false), the job and step that failed (exact-SHA gate, Cloud Build after approval), a runner queue since a given time, a certifying workflow that is not green, or no `Deploy` run at all. When the service converges it comments and closes that issue. An unreadable health endpoint counts as not converged and the issue says so.
 
 It uses only the caller's `GITHUB_TOKEN` (`contents: read`, `actions: read`, `issues: write`): no cloud credentials and no secrets, enforced by `scripts/validate-workflow-contracts.sh`. The caller file must live on the default branch (GitHub only fires `schedule` there). Set `dry_run: true` to log the issue it would open without writing anything; the logic is in `scripts/deploy-convergence.mjs` and runs locally with `GITHUB_REPOSITORY=owner/repo HEALTH_URL=... SHA_FIELD=commit DEPLOY_WORKFLOW=Deploy node scripts/deploy-convergence.mjs --dry-run`. Full example: `docs/examples/deploy-convergence-caller.yml`.
 
