@@ -1,7 +1,17 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 const GITHUB_API_ORIGIN = "https://api.github.com";
+// GitHub shows at most 10 error annotations per step; stay inside that limit.
+const MAX_ANNOTATIONS = 10;
+const MAX_ANNOTATION_FIELD = 120;
+const MAX_JSON_FIELD = 512;
+// Anything outside these sets is replaced by "?" before it reaches a workflow
+// command or the autofix JSON. Package names, versions and lockfile paths come
+// from the scanned (attacker-controllable) tree, so they are data, never syntax.
+const NAME_CHARSET = /[^A-Za-z0-9._+~@/:-]/g;
+const TARGET_CHARSET = /[^A-Za-z0-9._+~@/: -]/g;
+const VERSION_CHARSET = /[^A-Za-z0-9._+~:, -]/g;
 const GHSA = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/;
 const CVE = /^CVE-\d{4}-\d{4,}$/;
 const ADVISORY_REFERENCE = new RegExp(
@@ -150,11 +160,24 @@ export async function evaluateTrivyReport(report, { severity, fetchImpl = fetch 
   }
 
   const retained = [];
+  const retainedDetails = [];
   const suppressed = [];
   let secrets = 0;
   let misconfigurations = 0;
 
   for (const result of report.Results) {
+    // `retained` keeps only the IDs (public contract); the details feed the
+    // annotations and the autofix JSON and never influence what blocks.
+    const retain = (finding) => {
+      retained.push(finding.VulnerabilityID);
+      retainedDetails.push({
+        id: finding.VulnerabilityID,
+        pkg: finding.PkgName,
+        installed: typeof finding.InstalledVersion === "string" ? finding.InstalledVersion : "",
+        fixed: typeof finding.FixedVersion === "string" ? finding.FixedVersion : "",
+        target: result.Target,
+      });
+    };
     if (!isRecord(result)) throw new Error("unrecognized-trivy-result");
     if (typeof result.Target !== "string" || !result.Target || !RESULT_CLASSES.has(result.Class)) {
       throw new Error("unrecognized-trivy-result");
@@ -192,14 +215,13 @@ export async function evaluateTrivyReport(report, { severity, fetchImpl = fetch 
     for (const finding of result.Vulnerabilities ?? []) {
       const severity = validateVulnerability(finding);
       if (!floor.has(severity)) continue;
-      const id = finding.VulnerabilityID;
       if (result.Class !== "lang-pkgs" || result.Type !== "npm") {
-        retained.push(id);
+        retain(finding);
         continue;
       }
       const candidate = candidateFromFinding(finding);
       if (!candidate) {
-        retained.push(id);
+        retain(finding);
         continue;
       }
       try {
@@ -207,27 +229,147 @@ export async function evaluateTrivyReport(report, { severity, fetchImpl = fetch 
         if (advisoryMatches({ advisory, candidate, packageName: finding.PkgName })) {
           suppressed.push(advisory.ghsa_id);
         } else {
-          retained.push(id);
+          retain(finding);
         }
       } catch {
-        retained.push(id);
+        retain(finding);
       }
     }
   }
-  return { retained, suppressed, secrets, misconfigurations, blocking: retained.length + secrets + misconfigurations };
+  return { retained, retainedDetails, suppressed, secrets, misconfigurations, blocking: retained.length + secrets + misconfigurations };
+}
+
+function restrict(value, charset) {
+  let text = typeof value === "string" ? value.replace(charset, "?").trim() : "";
+  while (text.includes("::")) text = text.replaceAll("::", "");
+  return text;
+}
+
+function clip(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** Escape a workflow-command message exactly as the Actions runner decodes it. */
+export function escapeWorkflowData(text) {
+  return String(text).replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+}
+
+function sanitizedDetail(detail, limit) {
+  const field = (value, charset) => clip(restrict(value, charset), limit);
+  return {
+    id: safeId(detail.id) ? detail.id : "",
+    pkg: field(detail.pkg, NAME_CHARSET),
+    installed: field(detail.installed, VERSION_CHARSET),
+    fixed: field(detail.fixed, VERSION_CHARSET),
+    target: field(detail.target, TARGET_CHARSET),
+  };
+}
+
+function uniqueBy(details, keyOf) {
+  const seen = new Set();
+  return details.filter((detail) => {
+    const key = keyOf(detail).join("\u0000");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Retained vulnerability findings in the shape a future autofix step consumes. */
+export function autofixEntries(result) {
+  const entries = result.retainedDetails.map((detail) => sanitizedDetail(detail, MAX_JSON_FIELD));
+  return uniqueBy(entries, (entry) => [entry.id, entry.pkg, entry.installed, entry.target]);
+}
+
+function vulnerabilityAnnotation({ id, pkg, installed, fixed, target }) {
+  const fix = fixed ? `corrige ${fixed}` : "sin versión corregida";
+  const where = target ? ` (${target})` : "";
+  return `::error title=CVE bloqueante::${escapeWorkflowData(`${id} en ${pkg} ${installed || "versión desconocida"} → ${fix}${where}`)}`;
+}
+
+/**
+ * GitHub annotations for the blocking findings. Pure presentation: it reads
+ * the evaluation result and never changes what blocks or the exit code.
+ * Secrets and misconfigurations get one count-only line, never their content.
+ * `max` bounds the error annotations (GitHub shows 10 per step); the overflow
+ * is reported once as a notice.
+ */
+export function formatAnnotations(result, { max = MAX_ANNOTATIONS } = {}) {
+  const lines = [];
+  let budget = max;
+  if (result.secrets + result.misconfigurations > 0) {
+    lines.push(
+      `::error title=Secretos y misconfiguraciones bloqueantes::${Number(result.secrets)} secreto(s) y ` +
+      `${Number(result.misconfigurations)} misconfiguración(es) con severidad bloqueante; el contenido no se muestra`,
+    );
+    budget -= 1;
+  }
+  budget = Math.max(0, budget);
+  const unique = uniqueBy(
+    result.retainedDetails
+      .map((detail) => sanitizedDetail(detail, MAX_ANNOTATION_FIELD))
+      .filter((detail) => detail.id),
+    (detail) => [detail.id, detail.pkg, detail.installed],
+  );
+  for (const detail of unique.slice(0, budget)) lines.push(vulnerabilityAnnotation(detail));
+  if (unique.length > budget) {
+    lines.push(`::notice title=CVE bloqueante::y ${unique.length - budget} CVE bloqueante(s) más sin anotar (límite de ${max} anotaciones por paso)`);
+  }
+  return lines;
 }
 
 function usage() {
-  return "Usage: node gate-trivy-report.mjs --report <trivy.json> --severity <HIGH,CRITICAL>";
+  return "Usage: node gate-trivy-report.mjs --report <trivy.json> --severity <HIGH,CRITICAL> [--json-out <findings.json>]";
+}
+
+function parseArgs(args) {
+  const flags = new Map();
+  if (args.length % 2 !== 0) throw new Error(usage());
+  for (let index = 0; index < args.length; index += 2) {
+    const [flag, value] = [args[index], args[index + 1]];
+    if (!["--report", "--severity", "--json-out"].includes(flag) || flags.has(flag) || !value) {
+      throw new Error(usage());
+    }
+    flags.set(flag, value);
+  }
+  if (!flags.has("--report") || !flags.has("--severity")) throw new Error(usage());
+  return { report: flags.get("--report"), severity: flags.get("--severity"), jsonOut: flags.get("--json-out") };
+}
+
+function bestEffortWarning(what, error) {
+  const reason = clip(restrict(error?.message ?? String(error), TARGET_CHARSET), MAX_ANNOTATION_FIELD);
+  return `::warning title=Trivy gate (best-effort)::${escapeWorkflowData(`${what} falló y se omite; el veredicto de la puerta no cambia: ${reason}`)}`;
+}
+
+/**
+ * Annotations and the autofix JSON are presentation only. Every gate consumer
+ * runs this script on `@v1`, so a failure here (an unwritable --json-out path,
+ * unexpected data in a finding) must never change the verdict: it is caught,
+ * reported as one warning and swallowed. This function never throws.
+ */
+export async function publishExtras(result, { jsonOut, write = writeFile, log = console.log, format = formatAnnotations } = {}) {
+  try {
+    for (const line of format(result)) log(line);
+  } catch (error) {
+    log(bestEffortWarning("Anotar las CVE bloqueantes", error));
+  }
+  if (!jsonOut) return;
+  try {
+    await write(jsonOut, `${JSON.stringify(autofixEntries(result), null, 2)}\n`, "utf8");
+  } catch (error) {
+    log(bestEffortWarning("Escribir --json-out", error));
+  }
 }
 
 async function main(args) {
-  if (args.length !== 4 || args[0] !== "--report" || args[2] !== "--severity") throw new Error(usage());
-  const report = JSON.parse(await readFile(args[1], "utf8"));
-  const result = await evaluateTrivyReport(report, { severity: args[3] });
+  const options = parseArgs(args);
+  const report = JSON.parse(await readFile(options.report, "utf8"));
+  const result = await evaluateTrivyReport(report, { severity: options.severity });
+  // The verdict is fixed here, before any presentation work.
+  if (result.blocking > 0) process.exitCode = 1;
   const ids = [...new Set(result.retained)].filter(safeId).join(",") || "none";
   console.log(`Trivy gate: ${result.blocking} blocking; ${result.suppressed.length} withdrawn advisory finding(s) suppressed; retained IDs: ${ids}.`);
-  if (result.blocking > 0) process.exitCode = 1;
+  await publishExtras(result, { jsonOut: options.jsonOut });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
