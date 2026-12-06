@@ -1,0 +1,101 @@
+name: Reusable deploy convergence
+
+# Vigilante de convergencia: avisa cuando el servicio en produccion lleva horas
+# sin servir el ultimo commit de la rama por defecto, y dice POR QUE.
+#
+# Nace del 06-dic-2026: una CVE bloqueo los deploys de 4 repos durante horas y
+# nada avisó. Los runs de Deploy terminaban en success sin promover (el gate
+# `workflow_run` se saltaba y el verde era falso), otros paraban en el gate de
+# SHA exacto, y otros fallaban en Cloud Build tras la aprobacion. Ningun check
+# mira lo unico que importa: si lo que corre es lo ultimo que se mergeo.
+#
+# Solo usa el GITHUB_TOKEN del llamador: lee Actions y el repo, y abre/cierra UN
+# issue por repo. Sin credenciales de nube, sin secretos. El llamador lo lanza
+# con `schedule` y `workflow_dispatch` (un reusable no puede declararlos) y debe
+# conceder `contents: read`, `actions: read` e `issues: write`. Ejemplo en
+# docs/examples/deploy-convergence-caller.yml.
+
+on:
+  workflow_call:
+    inputs:
+      runner-label:
+        description: "Etiqueta de la flota de runners locales. Por defecto gundo-light: solo hace llamadas HTTP y gh api"
+        type: string
+        default: "gundo-light"
+      health_url:
+        description: "URL publica de salud que devuelve el commit servido (JSON)"
+        type: string
+        required: true
+      sha_field:
+        description: "Ruta con puntos al SHA completo dentro del JSON de salud, p. ej. commit o build.version"
+        type: string
+        default: "commit"
+      deploy_workflow:
+        description: "Nombre del workflow de deploy del llamador, p. ej. Deploy"
+        type: string
+        default: "Deploy"
+      certifying_workflows:
+        description: "Workflows que certifican el commit (CSV), p. ej. CI,Seguridad privada"
+        type: string
+        default: "CI"
+      grace_minutes:
+        description: "Minutos que puede llevar sin converger el commit relevante mas antiguo antes de avisar"
+        type: number
+        default: 45
+      ignore_paths:
+        description: "Globs (uno por linea o CSV) de ficheros que no se despliegan, p. ej. docs/** y **/*.md"
+        type: string
+        default: ""
+      label:
+        description: "Etiqueta del issue unico por repo"
+        type: string
+        default: "deploy-sin-converger"
+      dry_run:
+        description: "Lee y diagnostica pero no escribe nada en GitHub"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  convergence:
+    name: Convergencia del deploy
+    runs-on: [self-hosted, "${{ inputs.runner-label }}"]
+    # Una pasada sana tarda segundos; 5 minutos solo los alcanza un runner
+    # colgado, y entonces mejor morir que retener la flota ligera.
+    timeout-minutes: 5
+    # Un grupo por repo: dos pasadas a la vez (cron + dispatch) abririan dos
+    # issues. La nueva cancela a la que va en curso para que no se acumulen si
+    # un runner se cuelga. Es seguro porque cada pasada lee el estado de ahora
+    # y el issue se busca por etiqueta antes de crearlo: la siguiente pasada
+    # rehace lo que la cancelada dejara a medias.
+    concurrency:
+      group: deploy-convergence-${{ github.repository }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout gundo-workflows scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: jplannnou/gundo-workflows
+          ref: v1
+          path: .gundo-workflows
+          persist-credentials: false
+
+      # Los inputs viajan por `env`, nunca interpolados en el script: un valor
+      # con comillas o `$(...)` no puede ejecutar nada.
+      - name: Comprobar convergencia y abrir o cerrar el issue
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEALTH_URL: ${{ inputs.health_url }}
+          SHA_FIELD: ${{ inputs.sha_field }}
+          DEPLOY_WORKFLOW: ${{ inputs.deploy_workflow }}
+          CERTIFYING_WORKFLOWS: ${{ inputs.certifying_workflows }}
+          GRACE_MINUTES: ${{ inputs.grace_minutes }}
+          IGNORE_PATHS: ${{ inputs.ignore_paths }}
+          LABEL: ${{ inputs.label }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: node .gundo-workflows/scripts/deploy-convergence.mjs
