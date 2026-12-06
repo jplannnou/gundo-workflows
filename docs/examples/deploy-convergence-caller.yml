@@ -1,0 +1,40 @@
+# Vigilante de convergencia de deploy: copiar a `.github/workflows/` del repo
+# del servicio, en la RAMA POR DEFECTO (GitHub solo dispara `schedule` desde
+# ella). Ajustar `health_url`, `sha_field` y los nombres de workflow.
+#
+# Los tres permisos son obligatorios: un reusable solo puede recortar los del
+# llamador, nunca ampliarlos. Sin credenciales de nube ni secretos: usa solo el
+# GITHUB_TOKEN del propio repo.
+name: Deploy convergence
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Diagnostica sin abrir ni cerrar issues"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  convergence:
+    uses: jplannnou/gundo-workflows/.github/workflows/reusable-deploy-convergence.yml@v1
+    with:
+      runner-label: gundo-local
+      # Debe devolver el SHA completo de 40 caracteres del commit que corre.
+      health_url: https://servicio.example.com/health
+      sha_field: commit
+      deploy_workflow: Deploy
+      certifying_workflows: CI,Seguridad privada
+      grace_minutes: 45
+      # Cambios que nunca llegan al servicio: no cuentan como "sin desplegar".
+      ignore_paths: |
+        docs/**
+        **/*.md
+      dry_run: ${{ inputs.dry_run == true }}

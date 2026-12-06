@@ -124,4 +124,62 @@ if [[ -n "$gcloud_without_skip" ]]; then
   exit 1
 fi
 
+# Vigilante de convergencia de deploy: corre en el repo del llamador con SU
+# GITHUB_TOKEN y nada mas. Si un dia gana `id-token`, un secreto o un login de
+# nube, deja de ser un vigilante inofensivo y pasa a ser una puerta a produccion
+# que corre cada 15 minutos; por eso el contrato es cerrado y no una lista negra
+# de permisos. Se ignoran los comentarios, que es donde se explica el porque.
+CONVERGENCE_WORKFLOW="${CONVERGENCE_WORKFLOW:-.github/workflows/reusable-deploy-convergence.yml}"
+if [[ ! -f "$CONVERGENCE_WORKFLOW" ]]; then
+  echo "::error file=$CONVERGENCE_WORKFLOW::Falta el reusable del vigilante de convergencia"
+  exit 1
+fi
+convergence_code="$(grep -Ev '^[[:space:]]*#' "$CONVERGENCE_WORKFLOW" || true)"
+
+convergence_permissions=$(awk '
+  /^permissions:[[:space:]]*$/ { in_block = 1; next }
+  in_block && /^[^[:space:]#]/ { in_block = 0 }
+  in_block && /^[[:space:]]+[^[:space:]#]/ { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print }
+' <<< "$convergence_code" | sort | paste -sd, -)
+if [[ "$convergence_permissions" != 'actions: read,contents: read,issues: write' ]] \
+  || [[ "$(grep -Ec '^[[:space:]]*permissions:' <<< "$convergence_code")" -ne 1 ]]; then
+  echo "::error file=$CONVERGENCE_WORKFLOW::El vigilante de convergencia solo puede usar permissions contents: read, actions: read e issues: write, una sola vez y a nivel de workflow (encontrado: ${convergence_permissions:-ninguno})"
+  exit 1
+fi
+
+if grep -En 'id-token|secrets[.:]|google-github-actions/|aws-actions/|workload_identity_provider|credentials_json|AWS_(ACCESS|SECRET)' <<< "$convergence_code"; then
+  echo "::error file=$CONVERGENCE_WORKFLOW::El vigilante de convergencia no puede usar credenciales de nube, id-token ni secretos: solo el GITHUB_TOKEN del llamador"
+  exit 1
+fi
+
+if ! grep -Fq 'GITHUB_TOKEN: ${{ github.token }}' <<< "$convergence_code"; then
+  echo "::error file=$CONVERGENCE_WORKFLOW::El vigilante de convergencia debe recibir GITHUB_TOKEN de github.token"
+  exit 1
+fi
+
+if ! grep -Fq 'node .gundo-workflows/scripts/deploy-convergence.mjs' <<< "$convergence_code"; then
+  echo "::error file=$CONVERGENCE_WORKFLOW::El vigilante de convergencia debe ejecutar scripts/deploy-convergence.mjs"
+  exit 1
+fi
+
+# Los inputs llegan por `env`; interpolarlos en un `run:` permitiria inyectar
+# comandos desde un valor con comillas o `$(...)`.
+run_interpolation=$(awk '
+  /^[[:space:]]*run:/ {
+    match($0, /^[[:space:]]*/); run_indent = RLENGTH; in_run = ($0 ~ /run:[[:space:]]*[|>]/)
+    if ($0 ~ /\$\{\{/) print FNR ": " $0
+    next
+  }
+  in_run {
+    match($0, /^[[:space:]]*/)
+    if ($0 !~ /^[[:space:]]*$/ && RLENGTH <= run_indent) { in_run = 0; next }
+    if ($0 ~ /\$\{\{/) print FNR ": " $0
+  }
+' <<< "$convergence_code" || true)
+if [[ -n "$run_interpolation" ]]; then
+  printf '%s\n' "$run_interpolation"
+  echo "::error file=$CONVERGENCE_WORKFLOW::Un run: del vigilante interpola \${{ }}; pasa el valor por env"
+  exit 1
+fi
+
 echo 'Workflow contracts are current.'

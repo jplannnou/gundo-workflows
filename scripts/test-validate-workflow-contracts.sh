@@ -54,6 +54,15 @@ mutations=(
   "semgrep diff-aware tambien en push|reusable-private-security.yml|*) baseline='' ;;|*) baseline=\"\$GITHUB_SHA\" ;;|Missing private security contract"
   "semgrep sin verificar la base|reusable-private-security.yml|git cat-file -e \"\${baseline}^{commit}\" 2>/dev/null|true|Semgrep diff-aware debe limitarse"
   "segundo --baseline-commit fijo|reusable-private-security.yml|--exclude '*.min.js' \\|--exclude '*.min.js' --baseline-commit HEAD~1 \\|Semgrep diff-aware debe limitarse"
+  # Vigilante de convergencia: contrato cerrado de permisos y sin credenciales.
+  'convergencia con actions: write|reusable-deploy-convergence.yml|  actions: read|  actions: write|El vigilante de convergencia solo puede usar permissions'
+  'convergencia sin issues: write|reusable-deploy-convergence.yml|  issues: write|  issues: read|El vigilante de convergencia solo puede usar permissions'
+  'convergencia con id-token|reusable-deploy-convergence.yml|timeout-minutes: 10|id-token: write|no puede usar credenciales de nube'
+  'convergencia con un secreto|reusable-deploy-convergence.yml|{{ github.token }}|{{ secrets.DEPLOY_KEY }}|no puede usar credenciales de nube'
+  'convergencia con login de nube|reusable-deploy-convergence.yml|name: Checkout gundo-workflows scripts|uses: google-github-actions/auth@v3|no puede usar credenciales de nube'
+  'convergencia sin github.token|reusable-deploy-convergence.yml|GITHUB_TOKEN: ${{ github.token }}|GITHUB_TOKEN: ${{ inputs.label }}|debe recibir GITHUB_TOKEN de github.token'
+  'convergencia no ejecuta el script|reusable-deploy-convergence.yml|scripts/deploy-convergence.mjs|scripts/otro.mjs|debe ejecutar scripts/deploy-convergence.mjs'
+  'convergencia interpola un input en run|reusable-deploy-convergence.yml|run: node .gundo-workflows/scripts/deploy-convergence.mjs|run: node .gundo-workflows/scripts/deploy-convergence.mjs ${{ inputs.health_url }}|interpola'
 )
 
 for mutation in "${mutations[@]}"; do

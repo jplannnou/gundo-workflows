@@ -9,6 +9,7 @@ Reusable GitHub Actions workflows and templates for the Gundo platform. One plac
 | `.github/workflows/reusable-ci.yml` | Lint + typecheck + build + tests + Trivy scan for any pnpm monorepo |
 | `.github/workflows/reusable-private-security.yml` | Free private-repo gate: Trivy + Gitleaks on self-hosted runners only |
 | `.github/workflows/reusable-cloudbuild-guard.yml` | Contracts on the caller's `cloudbuild*.yaml`: no dead rescue steps (opt-in) |
+| `.github/workflows/reusable-deploy-convergence.yml` | Watchdog: alerts when production serves an older commit than the default branch, and says why |
 | `.github/workflows/reusable-build-sign.yml` | Build Docker image → push to Artifact Registry → Cosign sign → SPDX SBOM |
 | `.github/workflows/reusable-deploy-cloudrun.yml` | Canary deploy to Cloud Run with SLO-watched auto-rollback |
 | `.github/workflows/reusable-deploy-firebase.yml` | Firebase Hosting deploy using WIF (no JSON keys) |
@@ -129,6 +130,39 @@ jobs:
 ```
 
 Fails when a step reads a `/workspace` file that another step writes only right before exiting non-zero. Cloud Build starts no further step after a failure without `allowFailure`, so that reader (a "handle conflict" or "retry" step) never runs. Fix it by removing the rescue or by resolving the problem before the failing step. Enable it once the repo's `cloudbuild*.yaml` passes: `scripts/cloudbuild-dead-rescue-guard.mjs` runs locally on a JSON copy (`npx yaml@2.9.1 --json --single < cloudbuild.yaml`).
+
+### Deploy convergence watchdog
+
+```yaml
+name: Deploy convergence
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  convergence:
+    uses: jplannnou/gundo-workflows/.github/workflows/reusable-deploy-convergence.yml@v1
+    with:
+      runner-label: gundo-local
+      health_url: https://servicio.example.com/health
+      sha_field: commit                       # dotted path to the full SHA in the health JSON
+      deploy_workflow: Deploy
+      certifying_workflows: CI,Seguridad privada
+      grace_minutes: 45
+      ignore_paths: |
+        docs/**
+        **/*.md
+```
+
+Every 15 minutes it reads the commit the service reports at `health_url` and the head of the default branch. It is converged when they are equal, when the head is already contained in what is served, or when every file that differs matches `ignore_paths`. Otherwise, once the oldest undeployed relevant commit is older than `grace_minutes`, it opens (or updates) **one** issue labelled `deploy-sin-converger` that names the cause from the runs of the head SHA: a green `Deploy` that never promoted (the `workflow_run` gate skipped, so the green is false), the job and step that failed (exact-SHA gate, Cloud Build after approval), a runner queue since a given time, a certifying workflow that is not green, or no `Deploy` run at all. When the service converges it comments and closes that issue. An unreadable health endpoint counts as not converged and the issue says so.
+
+It uses only the caller's `GITHUB_TOKEN` (`contents: read`, `actions: read`, `issues: write`): no cloud credentials and no secrets, enforced by `scripts/validate-workflow-contracts.sh`. The caller file must live on the default branch (GitHub only fires `schedule` there). Set `dry_run: true` to log the issue it would open without writing anything; the logic is in `scripts/deploy-convergence.mjs` and runs locally with `GITHUB_REPOSITORY=owner/repo HEALTH_URL=... SHA_FIELD=commit DEPLOY_WORKFLOW=Deploy node scripts/deploy-convergence.mjs --dry-run`. Full example: `docs/examples/deploy-convergence-caller.yml`.
 
 ## Versioning
 
