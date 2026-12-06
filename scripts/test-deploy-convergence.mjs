@@ -435,7 +435,10 @@ for (const [name, health, expected] of [
     const text = created(w).body.body;
     assert.ok(text.includes("No se pudo leer el commit servido"), text);
     assert.ok(text.includes(expected), text);
-    assert.ok(text.includes("https://health.example.test/health"), "muestra la URL sin query");
+    // La URL va en su propio bloque de código y debe ser exactamente origen + ruta, sin query.
+    const servedLine = text.split("\n").find((line) => line.startsWith("- Commit servido:")) ?? "";
+    const shownUrls = [...servedLine.matchAll(/`([^`]*)`/g)].map((m) => m[1]).filter((s) => s.startsWith("https:"));
+    assert.deepEqual(shownUrls, ["https://health.example.test/health"], "muestra la URL sin query");
     assertNoLeak(w, logs);
   });
 }

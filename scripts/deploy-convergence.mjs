@@ -43,7 +43,6 @@ const FIELD_RE = /^[A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*$/;
 const MARKER_RE = /<!-- deploy-convergence:v1 key=([0-9a-f]{12}) -->/;
 
 const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "startup_failure"]);
-const PENDING_STATUSES = new Set(["queued", "requested", "pending", "waiting", "in_progress"]);
 // Un job "de despliegue" promueve o publica; un job "gate" decide si se puede.
 // El verde falso es: ningun job de despliegue corrio, solo se omitieron.
 const DEPLOY_JOB_RE = /promot|promov|deploy|despleg|canary|cloud ?build|cloud ?run|rollout|release|publish/i;
