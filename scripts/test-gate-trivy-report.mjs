@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { autofixEntries, escapeWorkflowData, evaluateTrivyReport, formatAnnotations } from "./gate-trivy-report.mjs";
+import { autofixEntries, escapeWorkflowData, evaluateTrivyReport, formatAnnotations, publishExtras } from "./gate-trivy-report.mjs";
 
 const activeNodeForge = {
   ghsa_id: "GHSA-86w9-cpqp-85rv", cve_id: "CVE-2026-85393", withdrawn_at: null,
@@ -401,4 +401,34 @@ test("the CLI rejects unknown, repeated or valueless flags and missing required 
     assert.match(run.stderr, /::error::Trivy report gate failed closed/);
     assert.equal(run.stdout, "");
   }
+});
+
+test("--json-out que no se puede escribir no cambia el veredicto: limpio sigue en 0", () => {
+  const unwritable = join(tmpdir(), "no-existe-gate-trivy", "sub", "findings.json");
+  const run = runGate(["--report", fixturePath("trivy-empty.json"), "--severity", "HIGH,CRITICAL", "--json-out", unwritable]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /::warning title=Trivy gate \(best-effort\)::Escribir --json-out falló/);
+});
+
+test("--json-out que no se puede escribir no cambia el veredicto: bloqueante sigue en 1", () => {
+  const unwritable = join(tmpdir(), "no-existe-gate-trivy", "sub", "findings.json");
+  const run = runGate(["--report", fixturePath("trivy-cross-spawn-blocking.json"), "--severity", "HIGH,CRITICAL", "--json-out", unwritable]);
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stdout, /Trivy gate: \d+ blocking/);
+  assert.match(run.stdout, /::warning title=Trivy gate \(best-effort\)::Escribir --json-out falló/);
+});
+
+test("publishExtras nunca lanza: anotación y escritura que fallan quedan en avisos", async () => {
+  const result = await evaluateTrivyReport(await readFixture("trivy-cross-spawn-blocking.json"), FLOOR);
+  const logged = [];
+  await assert.doesNotReject(publishExtras(result, {
+    jsonOut: "x.json",
+    log: (line) => logged.push(line),
+    format: () => { throw new Error("dato inesperado\n::set-output name=x::y"); },
+    write: async () => { throw new Error("EACCES"); },
+  }));
+  assert.equal(logged.length, 2);
+  assert.ok(logged.every((line) => line.startsWith("::warning title=Trivy gate (best-effort)::")));
+  assert.ok(logged.every((line) => !line.slice("::warning title=Trivy gate (best-effort)::".length).includes("::")));
+  assert.ok(logged.every((line) => !line.includes("\n")));
 });

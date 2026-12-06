@@ -336,15 +336,40 @@ function parseArgs(args) {
   return { report: flags.get("--report"), severity: flags.get("--severity"), jsonOut: flags.get("--json-out") };
 }
 
+function bestEffortWarning(what, error) {
+  const reason = clip(restrict(error?.message ?? String(error), TARGET_CHARSET), MAX_ANNOTATION_FIELD);
+  return `::warning title=Trivy gate (best-effort)::${escapeWorkflowData(`${what} falló y se omite; el veredicto de la puerta no cambia: ${reason}`)}`;
+}
+
+/**
+ * Annotations and the autofix JSON are presentation only. Every gate consumer
+ * runs this script on `@v1`, so a failure here (an unwritable --json-out path,
+ * unexpected data in a finding) must never change the verdict: it is caught,
+ * reported as one warning and swallowed. This function never throws.
+ */
+export async function publishExtras(result, { jsonOut, write = writeFile, log = console.log, format = formatAnnotations } = {}) {
+  try {
+    for (const line of format(result)) log(line);
+  } catch (error) {
+    log(bestEffortWarning("Anotar las CVE bloqueantes", error));
+  }
+  if (!jsonOut) return;
+  try {
+    await write(jsonOut, `${JSON.stringify(autofixEntries(result), null, 2)}\n`, "utf8");
+  } catch (error) {
+    log(bestEffortWarning("Escribir --json-out", error));
+  }
+}
+
 async function main(args) {
   const options = parseArgs(args);
   const report = JSON.parse(await readFile(options.report, "utf8"));
   const result = await evaluateTrivyReport(report, { severity: options.severity });
-  if (options.jsonOut) await writeFile(options.jsonOut, `${JSON.stringify(autofixEntries(result), null, 2)}\n`, "utf8");
+  // The verdict is fixed here, before any presentation work.
+  if (result.blocking > 0) process.exitCode = 1;
   const ids = [...new Set(result.retained)].filter(safeId).join(",") || "none";
   console.log(`Trivy gate: ${result.blocking} blocking; ${result.suppressed.length} withdrawn advisory finding(s) suppressed; retained IDs: ${ids}.`);
-  for (const line of formatAnnotations(result)) console.log(line);
-  if (result.blocking > 0) process.exitCode = 1;
+  await publishExtras(result, { jsonOut: options.jsonOut });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
