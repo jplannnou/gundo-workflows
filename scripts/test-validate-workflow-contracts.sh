@@ -54,6 +54,8 @@ mutations=(
   "semgrep diff-aware tambien en push|reusable-private-security.yml|*) baseline='' ;;|*) baseline=\"\$GITHUB_SHA\" ;;|Missing private security contract"
   "semgrep sin verificar la base|reusable-private-security.yml|git cat-file -e \"\${baseline}^{commit}\" 2>/dev/null|true|Semgrep diff-aware debe limitarse"
   "segundo --baseline-commit fijo|reusable-private-security.yml|--exclude '*.min.js' \\|--exclude '*.min.js' --baseline-commit HEAD~1 \\|Semgrep diff-aware debe limitarse"
+  'historial sin comprobar que se miro entero|reusable-private-security.yml|node .gundo-workflows/scripts/scan-git-history.mjs --log-opts="$log_opts"|gitleaks git --log-opts="$log_opts" .|Missing private security contract'
+  'historial sobre un clon parcial|reusable-private-security.yml|- name: Discard a partial clone left by another workflow|- name: Otro paso|Missing private security contract'
   # Vigilante de convergencia: contrato cerrado de permisos y sin credenciales.
   'convergencia con actions: write|reusable-deploy-convergence.yml|  actions: read|  actions: write|El vigilante de convergencia solo puede usar permissions'
   'convergencia sin issues: write|reusable-deploy-convergence.yml|  issues: write|  issues: read|El vigilante de convergencia solo puede usar permissions'

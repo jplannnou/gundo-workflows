@@ -45,7 +45,7 @@ if grep -En 'uses: [^ ]+@(master|main|v[0-9]+([.]|$))' <<< "$private_security_so
   exit 1
 fi
 
-for contract in 'fetch-depth: 0' 'trivy fs' '--include-dev-deps' 'gitleaks git' 'GUNDO_SYNTHETIC_SECRET' 'issues: write' 'escaneo local fallido' 'Install verified Trivy with retry' '--retry 5' 'checksums.txt' 'Trivy checksum verification failed' "*) baseline='' ;;"; do
+for contract in 'fetch-depth: 0' 'trivy fs' '--include-dev-deps' 'gitleaks git' 'node .gundo-workflows/scripts/scan-git-history.mjs --log-opts=' 'Discard a partial clone left by another workflow' 'GUNDO_SYNTHETIC_SECRET' 'issues: write' 'escaneo local fallido' 'Install verified Trivy with retry' '--retry 5' 'checksums.txt' 'Trivy checksum verification failed' "*) baseline='' ;;"; do
   if ! grep -Fq -- "$contract" <<< "$private_security_source"; then
     echo "::error file=$PRIVATE_SECURITY_WORKFLOW::Missing private security contract: $contract"
     exit 1

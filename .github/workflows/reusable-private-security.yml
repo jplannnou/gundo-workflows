@@ -88,6 +88,24 @@ jobs:
       # the findings ever leave the runner; only the ruleset name is requested.
       SEMGREP_SEND_METRICS: "off"
     steps:
+      # Los runners propios conservan la carpeta entre jobs. Si otro workflow del
+      # mismo repo usa `sparse-checkout`, actions/checkout descarga con
+      # `blob:none` y el clon queda parcial para siempre: `fetch-depth: 0` trae
+      # commits, no los contenidos que faltan. Sin `.git`, checkout clona de cero.
+      - name: Discard a partial clone left by another workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git_dir="${GITHUB_WORKSPACE:?}/.git"
+          if [[ -d "$git_dir" ]] && {
+            git config --file "$git_dir/config" --get-regexp '^(remote\..*\.promisor|extensions\.partialclone)$' >/dev/null 2>&1 \
+              || compgen -G "$git_dir/objects/pack/*.promisor" >/dev/null
+          }; then
+            echo '::notice::El runner tenia un clon parcial; se descarta para descargar el historial completo.'
+            rm -rf -- "$git_dir"
+          fi
+
       - name: Check out full history
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -419,12 +437,20 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == 'pull_request' && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]]; then
             log_opts="${PR_BASE_SHA}..${PR_HEAD_SHA}"
           elif [[ "$GITHUB_EVENT_NAME" == 'push' && -n "$PUSH_BEFORE_SHA" && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
-            log_opts="${PUSH_BEFORE_SHA}..${GITHUB_SHA}"
+            if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              log_opts="${PUSH_BEFORE_SHA}..${GITHUB_SHA}"
+            else
+              # Tras un push forzado el commit anterior puede no estar en el clon.
+              echo "::warning::${PUSH_BEFORE_SHA} no esta en el checkout; se mira todo el historial."
+              log_opts='--all'
+            fi
           else
             log_opts='--all'
           fi
 
-          gitleaks git --redact --no-banner --exit-code 1 --log-opts="$log_opts" .
+          # Gitleaks sale con 0 aunque git no le haya dejado leer el historial. El
+          # script lo ejecuta y falla si miro menos commits de los que hay.
+          node .gundo-workflows/scripts/scan-git-history.mjs --log-opts="$log_opts"
 
       - name: Scan source for vulnerable code patterns
         id: sast

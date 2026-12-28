@@ -28,6 +28,8 @@ jobs:
         run: node --test scripts/test-trivy-installer.mjs
       - name: Trivy database concurrent cache isolation
         run: node --test scripts/test-trivy-cache-isolation.mjs
+      - name: Secret scan must cover the whole history
+        run: node --test scripts/test-scan-git-history.mjs
       - name: Runner Docker cache admission and GC coordination
         run: node --test scripts/test-runner-docker-cache-guard.mjs
       - name: Trivy withdrawn-advisory gate
